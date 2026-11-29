@@ -23,7 +23,7 @@
 - Пересылка текстовых сообщений, фото, видео, файлов, аудио, стикеров, контактов, геолокаций и ссылок
 - Поддержка пересланных и цитируемых сообщений (forward / reply)
 - Разное оформление для личных и групповых чатов
-- Ответ из Telegram обратно в Max (опционально, через inline-кнопку)
+- Ответ из Telegram обратно в Max (опционально, через inline-кнопку) — текстом или вложением (фото, файл, видео, голосовое)
 - Уведомления о статусе соединения с Max — при запуске, потере связи и восстановлении (с троттлингом, чтобы не спамить)
 - Поддержка SOCKS5-прокси для подключения к Telegram
 - Работает как userbot — подключается к вашему аккаунту Max через WebSocket
@@ -71,6 +71,7 @@ cp .env.example .env
 | `MAX_TOKEN`     | да           | Токен авторизации Max                          |
 | `MAX_DEVICE_ID` | да           | ID устройства Max                              |
 | `MAX_CHAT_IDS`  | нет          | список ID чатов Max, разделенных запятой       |
+| `MAX_EXCLUDE_CHAT_IDS` | нет   | список ID чатов Max, которые нужно исключить из пересылки, разделенных запятой (если чат есть и в `MAX_CHAT_IDS`, и здесь — он исключается) |
 | `MAX_PROXY`     | нет          | SOCKS5-прокси для подключения к Max (`socks5://host:port`) |
 | `TG_BOT_TOKEN`  | да           | Токен Telegram-бота                            |
 | `TG_CHAT_ID`    | да           | ID чата, куда пересылать сообщения             |
@@ -82,6 +83,16 @@ cp .env.example .env
 | `TG_WRITE_TIMEOUT` | нет       | Таймаут отправки обычного запроса к Telegram, в секундах |
 | `TG_MEDIA_WRITE_TIMEOUT` | нет | Таймаут загрузки медиафайлов в Telegram, в секундах. Увеличьте, если файлы отправляются повторно из-за медленного прокси |
 | `TG_BASE_URL`   | нет          | Адрес своего сервера Telegram Bot API вместо `api.telegram.org` (например `http://localhost:8081`), полезно вместе с telegram-bot-api  |
+
+### Как узнать ID чата Max (для `MAX_CHAT_IDS` / `MAX_EXCLUDE_CHAT_IDS`)
+
+Запустите бота (можно без `MAX_CHAT_IDS`/`MAX_EXCLUDE_CHAT_IDS` — тогда пересылается всё) и посмотрите в логах при подключении строку:
+
+```
+Known chats: {100: 'Dev Team', 99: 'DM:55', -758: 'Новости'}
+```
+
+Это словарь `{ID чата: название}` для всех чатов аккаунта — найдите нужное название и возьмите его числовой ключ. Если чат новый и в этот список не попал, дождитесь сообщения из него и посмотрите строку `New message: chat=<ID> ...` в логе.
 
 ## Запуск
 
@@ -221,9 +232,19 @@ Max (WebSocket) ──→ max2tg ──→ [SOCKS5 proxy] ──→ Telegram Bot
                        └────────── (если REPLY_ENABLED) ──────────────┘
 ```
 
-1. Приложение подключается к Max через WebSocket как ваш аккаунт
+1. Приложение подключается к Max через WebSocket (`wss://api.oneme.ru/websocket`, бинарный протокол: пакеты в формате MessagePack, при необходимости сжатые LZ4) как ваш аккаунт
 2. Новые входящие сообщения пересылаются в указанный Telegram-чат
-3. Если `REPLY_ENABLED=true`, под каждым сообщением появляется кнопка «Ответить» — нажав её, можно написать текст, который отправится обратно в соответствующий чат Max
+3. Если `REPLY_ENABLED=true`, под каждым сообщением появляется кнопка «Ответить» — нажав её, можно отправить обратно в соответствующий чат Max текст или вложение: фото, документ, видео, голосовое или аудио. Подпись к файлу уходит текстом сообщения. Telegram отдаёт ботам файлы размером до 20 МБ — более крупные вложения переслать не получится
+
+## Приватность и логи
+
+Логи и отладочные дампы содержат вашу переписку — учитывайте это, прежде чем куда-то их отправлять.
+
+**Обычные логи** (`logs/max2tg.log` и вывод `docker-compose logs`) содержат: начало текста каждого пересланного сообщения, имена контактов и названия чатов, имена файлов. Токена аккаунта Max там нет, подписанные ссылки на файлы с недавних версий обрезаются до `host/path`.
+
+**При `DEBUG=true`** в папку `debug/` дополнительно выгружаются сырые JSON-дампы: `snapshot.json` (профиль, список чатов, участники), `dispatch_*.json` (первые 20 входящих событий целиком, вместе с телами сообщений) и `contacts_response.json`. Маскирование к ним не применяется. Включайте отладку только когда она нужна, и удаляйте `debug/` после — сами файлы не удаляются и не перезаписываются.
+
+`logs/` и `debug/` исключены из git и из Docker-образа, но если вы прикладываете лог к issue или отправляете его кому-то — просмотрите его перед этим.
 
 ## Структура проекта
 
@@ -239,7 +260,7 @@ max2tg/
 │   └── tg_handler.py     # обработка ответов из Telegram
 ├── tests/
 │   ├── test_config.py             # тесты загрузки настроек
-│   ├── test_max_client.py         # тесты клиента Max (опкоды, парсинг)
+│   ├── test_max_client.py         # тесты клиента Max (опкоды, парсинг, бинарный протокол)
 │   ├── test_max_listener.py       # тесты форматирования сообщений
 │   ├── test_resolver.py           # тесты резолвинга имён контактов
 │   ├── test_tg_handler.py         # тесты обработки ответов из Telegram
@@ -268,7 +289,7 @@ pytest
 
 Тесты покрывают:
 - загрузку и валидацию конфигурации (`config.py`)
-- парсинг сообщений и опкоды WebSocket-клиента (`max_client.py`)
+- клиент Max: парсинг сообщений, опкоды и кодек бинарного протокола (`max_client.py`)
 - форматирование размеров файлов и определение типа медиа (`max_listener.py`)
 - резолвинг имён контактов и парсинг снапшота (`resolver.py`)
 - обработку ответов из Telegram и пересылку в Max (`tg_handler.py`)
@@ -289,7 +310,7 @@ Real-time message forwarding from **Max** messenger (max.ru) to **Telegram** —
 - Forwards text messages, photos, videos, files, audio, stickers, contacts, locations, and links
 - Supports forwarded and quoted messages (forward / reply)
 - Different formatting for DMs and group chats
-- Reply from Telegram back to Max (optional, via inline button)
+- Reply from Telegram back to Max (optional, via inline button) — text or an attachment (photo, file, video, voice)
 - Connection status notifications — on startup, disconnect, and reconnect (throttled to avoid spam)
 - SOCKS5 proxy support for connecting to Telegram
 - Works as a userbot — connects to your Max account via WebSocket
@@ -337,6 +358,7 @@ cp .env.example .env
 | `MAX_TOKEN` | yes | Max auth token |
 | `MAX_DEVICE_ID` | yes | Max device ID |
 | `MAX_CHAT_IDS` | no | Comma-separated list of Max chat IDs to listen to (all chats if unset) |
+| `MAX_EXCLUDE_CHAT_IDS` | no | Comma-separated list of Max chat IDs to exclude from forwarding (a chat listed in both `MAX_CHAT_IDS` and here is excluded) |
 | `MAX_PROXY` | no | SOCKS5 proxy for connecting to Max (`socks5://host:port`) |
 | `TG_BOT_TOKEN` | yes | Telegram bot token |
 | `TG_CHAT_ID` | yes | Chat ID to forward messages to |
@@ -348,6 +370,16 @@ cp .env.example .env
 | `TG_WRITE_TIMEOUT` | no | HTTP write timeout for regular Telegram requests, in seconds |
 | `TG_MEDIA_WRITE_TIMEOUT` | no | Upload timeout for media files to Telegram, in seconds. Increase if files are sent multiple times due to a slow proxy |
 | `TG_BASE_URL` | no | Your own Telegram Bot API server address instead of `api.telegram.org` (e.g. `http://localhost:8081`), useful together with telegram-bot-api  |
+
+### Finding a Max chat ID (for `MAX_CHAT_IDS` / `MAX_EXCLUDE_CHAT_IDS`)
+
+Start the bot (without `MAX_CHAT_IDS`/`MAX_EXCLUDE_CHAT_IDS` it forwards everything) and look for this line in the logs on connect:
+
+```
+Known chats: {100: 'Dev Team', 99: 'DM:55', -758: 'News'}
+```
+
+It's a `{chat ID: name}` dict of every chat on the account - find the name you need and take its numeric key. If the chat is new and wasn't in that list yet, wait for a message from it and check the `New message: chat=<ID> ...` log line.
 
 ## Running
 
@@ -487,9 +519,19 @@ Max (WebSocket) ──→ max2tg ──→ [SOCKS5 proxy] ──→ Telegram Bot
                        └────────── (if REPLY_ENABLED) ────────────────┘
 ```
 
-1. The app connects to Max via WebSocket using your account credentials
+1. The app connects to Max via WebSocket (`wss://api.oneme.ru/websocket`, a binary protocol: MessagePack packets, optionally LZ4-compressed) using your account credentials
 2. Incoming messages are forwarded to the specified Telegram chat
-3. If `REPLY_ENABLED=true`, each message includes a "Reply" button — press it, type your response, and it gets sent back to the corresponding Max chat
+3. If `REPLY_ENABLED=true`, each message includes a "Reply" button — press it and send back either text or an attachment (photo, document, video, voice or audio) to the corresponding Max chat. A file's caption is forwarded as the message text. Telegram caps bot file downloads at 20 MB, so larger attachments cannot be forwarded
+
+## Privacy and logs
+
+Logs and debug dumps contain your conversations — keep that in mind before sending them anywhere.
+
+**Regular logs** (`logs/max2tg.log` and `docker-compose logs` output) contain: the beginning of each forwarded message, contact and chat names, file names. They hold no Max account token, and signed file URLs are trimmed to `host/path`.
+
+**With `DEBUG=true`** raw JSON dumps are additionally written to `debug/`: `snapshot.json` (profile, chat list, participants), `dispatch_*.json` (the first 20 incoming events in full, message bodies included) and `contacts_response.json`. No masking is applied to these. Enable debugging only while you need it and delete `debug/` afterwards — the files are never removed or overwritten on their own.
+
+`logs/` and `debug/` are excluded from git and from the Docker image, but if you attach a log to an issue or send it to someone, review it first.
 
 ## Project Structure
 
@@ -505,7 +547,7 @@ max2tg/
 │   └── tg_handler.py     # handles replies from Telegram
 ├── tests/
 │   ├── test_config.py             # settings loading tests
-│   ├── test_max_client.py         # Max client tests (opcodes, parsing)
+│   ├── test_max_client.py         # Max client tests (opcodes, parsing, binary protocol)
 │   ├── test_max_listener.py       # message formatting tests
 │   ├── test_resolver.py           # contact name resolution tests
 │   ├── test_tg_handler.py         # Telegram reply handler tests
@@ -534,7 +576,7 @@ pytest
 
 Test coverage:
 - configuration loading and validation (`config.py`)
-- message parsing and WebSocket opcodes (`max_client.py`)
+- the Max client: message parsing, opcodes and the binary frame codec (`max_client.py`)
 - file size formatting and media type detection (`max_listener.py`)
 - contact name resolution and snapshot parsing (`resolver.py`)
 - Telegram reply handling and forwarding to Max (`tg_handler.py`)
