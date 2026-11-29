@@ -96,6 +96,7 @@ async def main():
     sender = TelegramSender(
         settings.tg_bot_token,
         settings.tg_chat_id,
+        settings.tg_service_chat_id,
         proxy_url=settings.tg_proxy,
         read_timeout=settings.tg_read_timeout,
         write_timeout=settings.tg_write_timeout,
@@ -105,7 +106,7 @@ async def main():
     await sender.start()
 
     client = create_max_client(
-        settings.max_token, settings.max_device_id, sender, settings.max_chat_ids,
+        settings.max_token, settings.max_device_id, sender, settings.max_chat_ids, settings.max_sender_ids,
         debug=settings.debug, reply_enabled=settings.reply_enabled, proxy_url=settings.max_proxy,
         exclude_chat_ids=settings.max_exclude_chat_ids,
     )

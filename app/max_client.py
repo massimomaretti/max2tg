@@ -253,6 +253,7 @@ class MaxMessage:
     link: dict = field(default_factory=dict)
     raw: dict = field(default_factory=dict)
     update_time: Any = None
+    silent: bool = False
 
 
 class MaxClient:
@@ -263,7 +264,7 @@ class MaxClient:
     # (NOTIF_ATTACH). Sending earlier fails with "attachment.not.ready".
     ATTACH_READY_TIMEOUT_SEC = 60
 
-    def __init__(self, token: str, device_id: str, chat_ids: str | None = None, debug: bool = False,
+    def __init__(self, token: str, device_id: str, chat_ids: str | None = None, sender_ids: str | None = None, debug: bool = False,
                  proxy_url: str | None = None, exclude_chat_ids: str | None = None):
         self.token = token
         self.device_id = device_id
@@ -289,6 +290,9 @@ class MaxClient:
         self.exclude_chat_ids: list[int] = []
         if exclude_chat_ids:
             self.exclude_chat_ids.extend(map(int, map(str.strip, exclude_chat_ids.split(','))))
+        self.sender_ids: list[int] = []
+        if sender_ids:
+                    self.sender_ids.extend(map(int, map(str.strip, sender_ids.split(','))))
 
     # ── decorator API ──────────────────────────────────────────────
 
@@ -536,6 +540,7 @@ class MaxClient:
     def process_message(self, payload):
         if self._on_message_cb:
             msg = self._parse_message(payload)
+            msg.silent = not ((not self.sender_ids) or (msg.sender_id in self.sender_ids))
             if (msg is not None
                 and ((not self.chat_ids) or (msg.chat_id in self.chat_ids))
                 and msg.chat_id not in self.exclude_chat_ids
