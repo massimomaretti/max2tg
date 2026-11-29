@@ -1,11 +1,360 @@
 """Tests for app/max_client.py — OpCode enum and _parse_message."""
 
 import asyncio
+import logging
+import math
+import struct
+from types import SimpleNamespace
 
+import aiohttp
+import lz4.block
+import msgpack
 import pytest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from app.max_client import MaxClient, MaxMessage, OpCode
+from app.max_client import (
+    APP_VERSION,
+    MaxClient,
+    MaxMessage,
+    OpCode,
+    _BROWSER_HEADERS,
+    _USER_AGENT,
+    decode_frame,
+    encode_frame,
+    safe_url,
+)
+
+
+class _FakeWebSocket:
+    def __init__(self, messages):
+        self.messages = messages
+        self.index = 0
+        self.closed = False
+        self.sent = []
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self.index >= len(self.messages):
+            raise StopAsyncIteration
+        message = self.messages[self.index]
+        self.index += 1
+        return message
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        return False
+
+    async def send_bytes(self, frame):
+        self.sent.append(frame)
+
+
+class _FakeClientSession:
+    def __init__(self, ws):
+        self.ws = ws
+        self.ws_connect_calls = 0
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def ws_connect(self, *args, **kwargs):
+        self.ws_connect_calls += 1
+        return self.ws
+
+
+# ---------------------------------------------------------------------------
+# Binary WebSocket frame codec
+# ---------------------------------------------------------------------------
+
+class TestBinaryFrameCodec:
+    def test_round_trip_preserves_header_and_payload(self):
+        frame = encode_frame(
+            cmd=0,
+            seq=42,
+            opcode=OpCode.SEND_MESSAGE,
+            payload={"chatId": 7, "message": {"text": "hello"}},
+        )
+
+        assert len(frame[:10]) == 10
+        assert decode_frame(frame) == {
+            "cmd": 0,
+            "seq": 42,
+            "opcode": OpCode.SEND_MESSAGE,
+            "payload": {"chatId": 7, "message": {"text": "hello"}},
+        }
+
+    def test_large_payload_is_lz4_compressed(self):
+        payload = {"text": "x" * 200}
+        frame = encode_frame(cmd=1, seq=3, opcode=OpCode.DISPATCH, payload=payload)
+
+        plain_body = msgpack.packb(payload, use_bin_type=True, strict_types=True)
+        compressed_body = frame[10:]
+        expected_cof = math.ceil(len(plain_body) / len(compressed_body))
+
+        assert frame[6] == expected_cof
+        assert lz4.block.decompress(
+            compressed_body,
+            uncompressed_size=len(compressed_body) * expected_cof,
+        ) == plain_body
+        assert decode_frame(frame)["payload"] == payload
+
+    def test_msgpack_bigint_extension_round_trips_id(self):
+        big_id = 2**60 + 99
+        body = msgpack.packb(
+            {"id": msgpack.ExtType(1, msgpack.packb(big_id, use_bin_type=True))},
+            use_bin_type=True,
+        )
+        frame = struct.pack(">BBhhB", 10, 0, 1, OpCode.SEND_MESSAGE, 0) + len(body).to_bytes(3, "big") + body
+
+        assert decode_frame(frame)["payload"] == {"id": big_id}
+
+    def test_header_uses_signed_sequence_and_opcode_fields(self):
+        frame = encode_frame(cmd=3, seq=-1, opcode=300, payload={"error": "x"})
+
+        assert frame[:7] == struct.pack(">BBhhB", 10, 3, -1, 300, 0)
+        assert decode_frame(frame)["seq"] == -1
+
+    async def test_send_uses_a_binary_websocket_frame(self):
+        client = _make_client()
+        client._ws = Mock(closed=False)
+        client._ws.send_bytes = AsyncMock()
+
+        await client._send(OpCode.HEARTBEAT_PING, {"interactive": False})
+
+        frame = client._ws.send_bytes.await_args.args[0]
+        assert decode_frame(frame)["opcode"] == OpCode.HEARTBEAT_PING
+
+    async def test_send_wraps_sequence_after_signed_int16_maximum(self):
+        client = _make_client()
+        client._ws = Mock(closed=False)
+        client._ws.send_bytes = AsyncMock()
+        client._seq = 32767
+
+        await client._send(OpCode.HEARTBEAT_PING, {"interactive": False})
+        await client._send(OpCode.HEARTBEAT_PING, {"interactive": False})
+
+        first, second = [call.args[0] for call in client._ws.send_bytes.await_args_list]
+        assert decode_frame(first)["seq"] == 32767
+        assert decode_frame(second)["seq"] == -32768
+
+    def test_header_only_heartbeat_has_empty_payload(self):
+        frame = (
+            struct.pack(">BBhhB", 10, 0, 7, OpCode.HEARTBEAT_PING, 0)
+            + b"\x00\x00\x00"
+        )
+
+        assert decode_frame(frame)["payload"] == {}
+
+    def test_header_only_frame_of_any_opcode_has_empty_payload(self):
+        """An empty response must decode, not stall the caller until timeout."""
+        frame = (
+            struct.pack(">BBhhB", 10, 1, 7, OpCode.GET_MESSAGES, 0)
+            + b"\x00\x00\x00"
+        )
+
+        assert decode_frame(frame)["payload"] == {}
+
+    def test_msgpack_nil_has_empty_payload(self):
+        body = msgpack.packb(None)
+        frame = (
+            struct.pack(">BBhhB", 10, 1, 7, OpCode.HEARTBEAT_PING, 0)
+            + len(body).to_bytes(3, "big")
+            + body
+        )
+
+        assert decode_frame(frame)["payload"] == {}
+
+    @pytest.mark.asyncio
+    async def test_server_heartbeat_ping_sends_ack(self):
+        client = _make_client()
+        client._ws = Mock(closed=False)
+        client._ws.send_bytes = AsyncMock()
+
+        await client._handle({
+            "opcode": OpCode.HEARTBEAT_PING,
+            "cmd": 0,
+            "seq": 7,
+            "payload": {},
+        })
+
+        sent = decode_frame(client._ws.send_bytes.await_args.args[0])
+        assert sent["opcode"] == OpCode.HEARTBEAT_PING
+        assert sent["payload"] == {"interactive": True}
+
+    @pytest.mark.asyncio
+    async def test_run_skips_invalid_frame_without_reconnecting(self, caplog):
+        client = _make_client()
+        ws = _FakeWebSocket([
+            SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=b"\x00"),
+            SimpleNamespace(
+                type=aiohttp.WSMsgType.BINARY,
+                data=encode_frame(
+                    cmd=1,
+                    seq=7,
+                    opcode=OpCode.HEARTBEAT_PING,
+                    payload={},
+                ),
+            ),
+            SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=None),
+        ])
+        session = _FakeClientSession(ws)
+        client._on_disconnect_cb = AsyncMock(side_effect=asyncio.CancelledError)
+
+        with (
+            patch("app.max_client.aiohttp.ClientSession", return_value=session),
+            patch.object(client, "_handle", wraps=client._handle) as handle,
+            caplog.at_level(logging.ERROR, logger="app.max_client"),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await client.run()
+
+        assert session.ws_connect_calls == 1
+        assert handle.await_count == 1
+        assert "Skipping short MAX frame" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_run_survives_unexpected_decoder_error(self):
+        """A decoder failure outside the known exception types must not
+        tear down the connection either."""
+        client = _make_client()
+        ws = _FakeWebSocket([
+            SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=b"payload"),
+            SimpleNamespace(
+                type=aiohttp.WSMsgType.BINARY,
+                data=encode_frame(
+                    cmd=1,
+                    seq=7,
+                    opcode=OpCode.HEARTBEAT_PING,
+                    payload={},
+                ),
+            ),
+            SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=None),
+        ])
+        session = _FakeClientSession(ws)
+        client._on_disconnect_cb = AsyncMock(side_effect=asyncio.CancelledError)
+
+        real_decode = decode_frame
+        calls = 0
+
+        def flaky_decode(frame):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise TypeError("decoder bug")
+            return real_decode(frame)
+
+        with (
+            patch("app.max_client.aiohttp.ClientSession", return_value=session),
+            patch("app.max_client.decode_frame", side_effect=flaky_decode),
+            patch.object(client, "_handle", wraps=client._handle) as handle,
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await client.run()
+
+        assert session.ws_connect_calls == 1
+        assert handle.await_count == 1
+
+
+class TestBinaryPayloadLogging:
+    async def test_auth_snapshot_with_binary_field_reaches_ready_callback(self):
+        client = _make_client()
+        received = []
+
+        @client.on_ready
+        async def ready(snapshot):
+            received.append(snapshot)
+
+        payload = {"profile": {"contact": {"id": 9}}, "binary": b"\x00\xff"}
+        await client._handle({"opcode": OpCode.AUTH_SNAPSHOT, "cmd": 1, "seq": 0, "payload": payload})
+        await asyncio.sleep(0)
+
+        assert received == [payload]
+
+
+class TestHelloPayload:
+    """Handshake packet must look like the web client's own hello."""
+
+    def test_repeats_the_web_client_field_set(self):
+        client = _make_client()
+        hello = client._hello_payload()
+
+        assert hello["deviceId"] == "dev"
+        assert hello["clientSessionId"] == client._client_session_id
+        assert hello["userAgent"] == {
+            "deviceType": "WEB",
+            "pushDeviceType": "WEBPUSH",
+            "locale": "ru",
+            "deviceLocale": "ru",
+            "osVersion": "Linux",
+            "deviceName": "Google Chrome 152.0",
+            "headerUserAgent": _USER_AGENT,
+            "isPwa": False,
+            "appVersion": APP_VERSION,
+            "screen": "1920x1080 1.0x",
+            "timezone": "Europe/Moscow",
+        }
+
+    def test_user_agent_matches_http_headers(self):
+        """hello and the HTTP headers must present the same browser."""
+        client = _make_client()
+        ua = client._hello_payload()["userAgent"]
+
+        assert ua["headerUserAgent"] == _BROWSER_HEADERS["User-Agent"]
+        assert '"152"' in _BROWSER_HEADERS["sec-ch-ua"]
+        assert _BROWSER_HEADERS["sec-ch-ua-platform"] == '"Linux"'
+
+    def test_client_session_id_captured_once_at_init(self):
+        with patch("app.max_client.time.time", return_value=1_700_000_000.5):
+            client = MaxClient(token="tok", device_id="dev")
+        assert client._client_session_id == 1_700_000_000_500
+
+    def test_hello_survives_a_wire_round_trip(self):
+        client = _make_client()
+        frame = encode_frame(cmd=0, seq=0, opcode=OpCode.HANDSHAKE, payload=client._hello_payload())
+        assert decode_frame(frame)["payload"] == client._hello_payload()
+
+
+class TestUnclaimedErrorResponse:
+    """An error reply nobody waits for (hello, auth) must not vanish silently."""
+
+    @pytest.mark.asyncio
+    async def test_cmd3_without_pending_future_is_logged(self, caplog):
+        client = _make_client()
+        with caplog.at_level(logging.WARNING, logger="app.max_client"):
+            await client._handle({
+                "opcode": OpCode.AUTH_SNAPSHOT,
+                "cmd": 3,
+                "seq": 7,
+                "payload": {"error": "auth.token.invalid"},
+            })
+
+        errors = [r for r in caplog.records
+                  if r.levelno == logging.WARNING and "<<< ERROR" in r.message]
+        assert errors, "unclaimed cmd=3 response must reach the log"
+        assert "auth.token.invalid" in errors[0].message
+
+    @pytest.mark.asyncio
+    async def test_event_is_not_mistaken_for_error(self, caplog):
+        client = _make_client()
+        with caplog.at_level(logging.WARNING, logger="app.max_client"):
+            await client._handle({
+                "opcode": OpCode.DISPATCH,
+                "cmd": 0,
+                "seq": 0,
+                "payload": {"chatId": 1, "message": {"id": 1}},
+            })
+
+        assert not [r for r in caplog.records if "<<< ERROR" in r.message]
+
+
+def test_current_max_app_version():
+    assert APP_VERSION == "26.11.9"
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +599,7 @@ class TestMaxClientInit:
         assert c._my_id is None
 
     def test_ws_url_constant(self):
-        assert MaxClient.WS_URL == "wss://ws-api.oneme.ru/websocket"
+        assert MaxClient.WS_URL == "wss://api.oneme.ru/websocket"
 
     def test_heartbeat_sec_constant(self):
         assert MaxClient.HEARTBEAT_SEC == 30
@@ -385,3 +734,265 @@ class TestMaskSensitive:
         masked = MaxClient._mask_sensitive(text)
         assert 'my-secret-token' not in masked
         assert 'MAX_TOKEN=***' in masked
+
+
+# ---------------------------------------------------------------------------
+# MaxClient.upload_file / send_message with attaches
+# ---------------------------------------------------------------------------
+
+_UPLOAD_INFO = {
+    "info": [{
+        "url": "https://file-ms.oneme.ru/upload/abc",
+        "fileId": "file-uuid",
+        "token": "tok-123",
+        "name": "photo.jpg",
+    }]
+}
+
+
+def _upload_client(cmd_response, post_ok=True):
+    client = MaxClient(token="tok", device_id="dev")
+    # These tests cover the upload slot and attach shape, not the wait for
+    # NOTIF_ATTACH — no notification arrives, so keep that wait out of the way.
+    client.ATTACH_READY_TIMEOUT_SEC = 0.01
+    client.cmd = AsyncMock(return_value=cmd_response)
+    client._post_file = AsyncMock(return_value=post_ok)
+    return client
+
+
+class TestUploadFile:
+    @pytest.mark.asyncio
+    async def test_returns_attach_on_success(self):
+        client = _upload_client(_UPLOAD_INFO)
+
+        attach = await client.upload_file(b"12345", "photo.jpg")
+
+        assert attach == {
+            "_type": "FILE",
+            "fileId": "file-uuid",
+            "token": "tok-123",
+            "name": "photo.jpg",
+            "size": 5,
+        }
+
+    @pytest.mark.asyncio
+    async def test_requests_upload_slot_with_name_size_ext(self):
+        client = _upload_client(_UPLOAD_INFO)
+
+        await client.upload_file(b"12345", "report.PDF")
+
+        payload = client.cmd.await_args.args[1]
+        assert payload["name"] == "report.PDF"
+        assert payload["size"] == 5
+        assert payload["ext"] == "pdf"  # lowercased, no dot
+        assert payload["count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_uses_file_upload_opcode(self):
+        client = _upload_client(_UPLOAD_INFO)
+
+        await client.upload_file(b"x", "a.txt")
+
+        assert client.cmd.await_args.args[0] == OpCode.FILE_UPLOAD
+
+    @pytest.mark.asyncio
+    async def test_filename_without_extension_sends_empty_ext(self):
+        client = _upload_client(_UPLOAD_INFO)
+
+        await client.upload_file(b"x", "README")
+
+        assert client.cmd.await_args.args[1]["ext"] == ""
+
+    @pytest.mark.asyncio
+    async def test_returns_none_on_empty_response(self):
+        client = _upload_client({})
+        assert await client.upload_file(b"x", "a.txt") is None
+
+    @pytest.mark.asyncio
+    async def test_returns_none_when_info_missing_fields(self):
+        client = _upload_client({"info": [{"url": "https://u", "fileId": "f"}]})  # no token
+        assert await client.upload_file(b"x", "a.txt") is None
+
+    @pytest.mark.asyncio
+    async def test_returns_none_when_http_post_fails(self):
+        client = _upload_client(_UPLOAD_INFO, post_ok=False)
+        assert await client.upload_file(b"x", "a.txt") is None
+
+    @pytest.mark.asyncio
+    async def test_does_not_post_when_no_upload_slot(self):
+        client = _upload_client({})
+
+        await client.upload_file(b"x", "a.txt")
+
+        client._post_file.assert_not_called()
+
+
+class TestSendMessageAttaches:
+    @pytest.mark.asyncio
+    async def test_attaches_included_when_given(self):
+        client = MaxClient(token="tok", device_id="dev")
+        client.cmd = AsyncMock(return_value={"ok": True})
+        attach = {"_type": "FILE", "fileId": "f", "token": "t", "name": "a.txt", "size": 1}
+
+        await client.send_message(42, "hi", attaches=[attach])
+
+        message = client.cmd.await_args.args[1]["message"]
+        assert message["attaches"] == [attach]
+
+    @pytest.mark.asyncio
+    async def test_attaches_key_absent_for_plain_text(self):
+        client = MaxClient(token="tok", device_id="dev")
+        client.cmd = AsyncMock(return_value={"ok": True})
+
+        await client.send_message(42, "hi")
+
+        assert "attaches" not in client.cmd.await_args.args[1]["message"]
+
+
+# ---------------------------------------------------------------------------
+# NOTIF_ATTACH — upload waits until the server reports the file processed
+# ---------------------------------------------------------------------------
+
+async def _wait_registered(client, timeout: float = 1.0) -> None:
+    """Block until upload_file has registered its NOTIF_ATTACH waiter."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not client._attach_waiters:
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("upload_file never registered an attach waiter")
+        await asyncio.sleep(0.001)
+
+
+async def _notify(client, file_id) -> None:
+    await client._handle({"opcode": OpCode.NOTIF_ATTACH, "cmd": 0,
+                          "payload": {"fileId": file_id}})
+
+
+class TestAttachReadyWait:
+    def _client(self, file_id=5187728943):
+        """Client whose upload slot returns the given fileId and whose POST succeeds."""
+        client = MaxClient(token="tok", device_id="dev")
+        client.ATTACH_READY_TIMEOUT_SEC = 0.2  # keep the suite fast
+        client.cmd = AsyncMock(return_value={
+            "info": [{"url": "https://u", "fileId": file_id, "token": "t", "name": "photo.jpg"}]
+        })
+        client._post_file = AsyncMock(return_value=True)
+        return client
+
+    @pytest.mark.asyncio
+    async def test_upload_waits_for_notif_attach(self):
+        client = self._client()
+        task = asyncio.create_task(client.upload_file(b"x", "photo.jpg"))
+        await _wait_registered(client)
+
+        assert not task.done(), "upload_file must wait for NOTIF_ATTACH"
+
+        await _notify(client, 5187728943)
+        attach = await asyncio.wait_for(task, timeout=1)
+        assert attach["fileId"] == 5187728943
+
+    @pytest.mark.asyncio
+    async def test_notification_for_other_file_does_not_release(self):
+        client = self._client()
+        task = asyncio.create_task(client.upload_file(b"x", "photo.jpg"))
+        await _wait_registered(client)
+
+        await _notify(client, 999)
+        assert not task.done(), "a different fileId must not release this upload"
+
+        await _notify(client, 5187728943)
+        await asyncio.wait_for(task, timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_string_and_int_file_ids_match(self):
+        """The upload slot and the notification may disagree on int vs str."""
+        client = self._client(file_id="5187728943")
+        task = asyncio.create_task(client.upload_file(b"x", "photo.jpg"))
+        await _wait_registered(client)
+
+        await _notify(client, 5187728943)
+        assert await asyncio.wait_for(task, timeout=1) is not None
+
+    @pytest.mark.asyncio
+    async def test_attaches_anyway_after_timeout(self):
+        """A missed notification must not silently lose the file."""
+        client = self._client()
+        client.ATTACH_READY_TIMEOUT_SEC = 0.01
+
+        assert await client.upload_file(b"x", "photo.jpg") is not None
+
+    @pytest.mark.asyncio
+    async def test_waiter_cleaned_up_after_upload(self):
+        client = self._client()
+        task = asyncio.create_task(client.upload_file(b"x", "photo.jpg"))
+        await _wait_registered(client)
+        await _notify(client, 5187728943)
+        await asyncio.wait_for(task, timeout=1)
+
+        assert client._attach_waiters == {}
+
+    @pytest.mark.asyncio
+    async def test_no_waiter_left_when_post_fails(self):
+        client = self._client()
+        client._post_file = AsyncMock(return_value=False)
+
+        assert await client.upload_file(b"x", "photo.jpg") is None
+        assert client._attach_waiters == {}
+
+    @pytest.mark.asyncio
+    async def test_cancelled_wait_gives_up_instead_of_attaching(self):
+        """A dropped connection cancels waiters; the file must not be attached blindly."""
+        client = self._client()
+        client.ATTACH_READY_TIMEOUT_SEC = 30  # must lose to the cancellation, not the timeout
+        task = asyncio.create_task(client.upload_file(b"x", "photo.jpg"))
+        await _wait_registered(client)
+
+        for fut in client._attach_waiters.values():
+            fut.cancel()
+
+        assert await asyncio.wait_for(task, timeout=1) is None
+
+    @pytest.mark.asyncio
+    async def test_notification_without_waiter_is_harmless(self):
+        client = MaxClient(token="tok", device_id="dev")
+        await _notify(client, 123)
+
+
+# ---------------------------------------------------------------------------
+# safe_url — signed URLs must not reach the logs
+# ---------------------------------------------------------------------------
+
+class TestSafeUrl:
+    def test_drops_query_string(self):
+        url = "https://file-ms.oneme.ru/download/abc?token=SIGNED_SECRET&exp=123"
+        assert safe_url(url) == "https://file-ms.oneme.ru/download/abc?…"
+
+    def test_signed_token_is_gone(self):
+        assert "SIGNED_SECRET" not in safe_url(
+            "https://cdn.oneme.ru/f/1?sig=SIGNED_SECRET"
+        )
+
+    def test_keeps_url_without_query_intact(self):
+        url = "https://cdn.oneme.ru/video/720.mp4"
+        assert safe_url(url) == url
+
+    def test_keeps_host_and_path_for_diagnostics(self):
+        shown = safe_url("https://cdn.oneme.ru/video/720.mp4?sig=x")
+        assert "cdn.oneme.ru" in shown
+        assert "/video/720.mp4" in shown
+
+    def test_none_and_empty(self):
+        assert safe_url(None) == "None"
+        assert safe_url("") == ""
+
+    def test_non_url_string(self):
+        assert safe_url("not a url") == "<non-url>"
+
+    def test_does_not_sanitize_a_secret_in_the_path(self):
+        """Documented limitation: only the query is stripped, never the path.
+
+        A Telegram file URL carries the bot token in its path, so safe_url is no
+        protection there — such URLs must not be logged at all. Asserting the
+        current behaviour here keeps that limitation visible instead of implied.
+        """
+        shown = safe_url("https://api.telegram.org/file/bot123:SECRET/photos/f.jpg")
+        assert "SECRET" in shown

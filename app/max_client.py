@@ -1,20 +1,149 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import random
 import re
+import struct
 import time
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
+import lz4.block
+import msgpack
 from aiohttp_socks import ProxyConnector
 
 log = logging.getLogger(__name__)
 
 DEBUG_DIR = "debug"
+APP_VERSION = "26.11.9"
+
+# 10-byte big-endian header: proto:uint8, cmd:uint8, seq:int16,
+# opcode:int16, LZ4 compression coefficient:uint8, length:uint24.
+FRAME_HEADER_SIZE = 10
+FRAME_PROTO = 10
+FRAME_LZ4_THRESHOLD = 32
+
+
+def _msgpack_default(value: Any) -> msgpack.ExtType:
+    """Encode integers outside MsgPack's native range as ext type 1."""
+    if isinstance(value, int):
+        return msgpack.ExtType(1, msgpack.packb(value, use_bin_type=True))
+    raise TypeError(f"cannot MsgPack-encode {type(value).__name__}")
+
+
+def _msgpack_ext_hook(code: int, data: bytes) -> Any:
+    if code != 1:
+        return msgpack.ExtType(code, data)
+    try:
+        return msgpack.unpackb(
+            data,
+            raw=False,
+            strict_map_key=False,
+            ext_hook=_msgpack_ext_hook,
+        )
+    except (msgpack.ExtraData, msgpack.FormatError, msgpack.StackError, ValueError) as exc:
+        raise ValueError("invalid MAX bigint MsgPack extension") from exc
+
+
+def _stringify_map_keys(value: Any) -> Any:
+    """Keep the dictionary shape exposed by the former JSON transport."""
+    if isinstance(value, dict):
+        return {str(key): _stringify_map_keys(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_stringify_map_keys(item) for item in value]
+    return value
+
+
+def _pack_uint24(value: int) -> bytes:
+    if not 0 <= value <= 0xFFFFFF:
+        raise ValueError("MAX frame body length must fit in 24 bits")
+    return value.to_bytes(3, "big")
+
+
+def encode_frame(cmd: int, seq: int, opcode: int, payload: dict) -> bytes:
+    """Encode one MAX binary WebSocket frame."""
+    body = msgpack.packb(payload, default=_msgpack_default, use_bin_type=True, strict_types=True)
+    compression = 0
+    if len(body) > FRAME_LZ4_THRESHOLD:
+        compressed = lz4.block.compress(body, store_size=False)
+        if len(compressed) < len(body):
+            compression = min(math.ceil(len(body) / len(compressed)), 0xFF)
+            body = compressed
+    header = struct.pack(">BBhhB", FRAME_PROTO, cmd, seq, int(opcode), compression) + _pack_uint24(len(body))
+    return header + body
+
+
+def decode_frame(frame: bytes) -> dict:
+    """Decode one MAX binary WebSocket frame into the legacy event envelope."""
+    try:
+        if len(frame) < FRAME_HEADER_SIZE:
+            raise ValueError("MAX frame is shorter than its header")
+        proto, cmd, seq, opcode, compression = struct.unpack(">BBhhB", frame[:7])
+        if proto != FRAME_PROTO:
+            raise ValueError(f"unsupported MAX frame proto {proto}")
+        body_length = int.from_bytes(frame[7:10], "big")
+        body = frame[FRAME_HEADER_SIZE:]
+        if len(body) != body_length:
+            raise ValueError("MAX frame body length does not match header")
+        if compression:
+            body = lz4.block.decompress(body, uncompressed_size=body_length * compression)
+        if not body:
+            # Header-only frames (heartbeats, empty responses) carry no payload.
+            payload = {}
+        else:
+            payload = msgpack.unpackb(
+                body,
+                raw=False,
+                strict_map_key=False,
+                ext_hook=_msgpack_ext_hook,
+            )
+            if payload is None:
+                payload = {}
+        if not isinstance(payload, dict):
+            raise ValueError("MAX frame payload must be a map")
+        payload = _stringify_map_keys(payload)
+        return {"cmd": cmd, "seq": seq, "opcode": opcode, "payload": payload}
+    except (ValueError, msgpack.UnpackException, lz4.block.LZ4BlockError) as exc:
+        if len(frame) >= FRAME_HEADER_SIZE:
+            proto, cmd, seq, opcode, compression = struct.unpack(">BBhhB", frame[:7])
+            body_length = int.from_bytes(frame[7:10], "big")
+            log.error(
+                "Skipping invalid MAX frame: "
+                "frame_size=%d, header=%s, proto=%d, "
+                "cmd=%d, seq=%d, opcode=%d, "
+                "compression=%d, declared_body=%d, "
+                "actual_body=%d, reason=%s",
+                len(frame),
+                frame[:FRAME_HEADER_SIZE].hex(),
+                proto,
+                cmd,
+                seq,
+                opcode,
+                compression,
+                body_length,
+                len(frame) - FRAME_HEADER_SIZE,
+                exc,
+            )
+        else:
+            log.error(
+                "Skipping short MAX frame: size=%d, data=%s, reason=%s",
+                len(frame),
+                frame.hex(),
+                exc,
+            )
+        raise
+
+
+def _json_default(value: Any) -> str:
+    """Prevent diagnostic logging from leaking binary payload content."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<{len(value)} bytes>"
+    return f"<{type(value).__name__}>"
 
 
 def _log_task_exception(task: "asyncio.Task") -> None:
@@ -22,19 +151,51 @@ def _log_task_exception(task: "asyncio.Task") -> None:
     if not task.cancelled() and task.exception() is not None:
         log.exception("Unhandled exception in background task", exc_info=task.exception())
 
+
+def safe_url(url: Any) -> str:
+    """Strip the query string so a URL can be logged.
+
+    Max signs its file and video links with a capability token in the query:
+    whoever reads the log must not get access to the file itself, so only
+    scheme://host/path is kept.
+
+    This does NOT sanitize a secret embedded in the path - a Telegram file URL
+    (https://api.telegram.org/file/bot<TOKEN>/...) stays readable, so such URLs
+    must never be logged at all, sanitized or not.
+    """
+    if not url:
+        return str(url)
+    try:
+        parts = urlsplit(str(url))
+    except ValueError:
+        return "<unparsable url>"
+    if not parts.scheme and not parts.netloc:
+        return "<non-url>"
+    shown = f"{parts.scheme}://{parts.netloc}{parts.path}"
+    return f"{shown}?…" if parts.query else shown
+
+# The client presents itself as a regular web.max.ru browser session. The
+# values below mirror what Chrome sends in its own hello packet; the HTTP
+# headers and the hello payload are both built from them, so keep them
+# consistent (user agent, Chrome version, OS) and bump APP_VERSION if Max
+# starts rejecting it.
 _USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "Mozilla/5.0 (X11; Linux x86_64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+    "Chrome/152.0.0.0 Safari/537.36"
 )
+_DEVICE_NAME = "Google Chrome 152.0"
+_OS_VERSION = "Linux"
+_SCREEN = "1920x1080 1.0x"
+_TIMEZONE = "Europe/Moscow"
 
 _BROWSER_HEADERS = {
     "User-Agent": _USER_AGENT,
     "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
     "Accept-Encoding": "gzip, deflate, br, zstd",
-    "sec-ch-ua": '"Chromium";v="131", "Google Chrome";v="131", "Not?A_Brand";v="99"',
+    "sec-ch-ua": '"Chromium";v="152", "Google Chrome";v="152", "Not?A_Brand";v="99"',
     "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
+    "sec-ch-ua-platform": '"Linux"',
 }
 
 _WS_HEADERS = {
@@ -74,8 +235,10 @@ class OpCode(IntEnum):
     SEND_MESSAGE = 64
     EDIT_MESSAGE = 67
     GET_VIDEO_URL = 83
+    FILE_UPLOAD = 87
     GET_FILE_URL = 88
     DISPATCH = 128
+    NOTIF_ATTACH = 136
 
 
 @dataclass
@@ -93,9 +256,12 @@ class MaxMessage:
 
 
 class MaxClient:
-    WS_URL = "wss://ws-api.oneme.ru/websocket"
+    WS_URL = "wss://api.oneme.ru/websocket"
     HEARTBEAT_SEC = 30
     RECONNECT_SEC = 5
+    # An uploaded file is not attachable until the server reports it processed
+    # (NOTIF_ATTACH). Sending earlier fails with "attachment.not.ready".
+    ATTACH_READY_TIMEOUT_SEC = 60
 
     def __init__(self, token: str, device_id: str, chat_ids: str | None = None, debug: bool = False,
                  proxy_url: str | None = None, exclude_chat_ids: str | None = None):
@@ -112,6 +278,10 @@ class MaxClient:
         self._session: aiohttp.ClientSession | None = None
         self._dispatch_counter = 0
         self._pending: dict[int, asyncio.Future] = {}
+        # fileId (as str) → future resolved when NOTIF_ATTACH says it is processed
+        self._attach_waiters: dict[str, asyncio.Future] = {}
+        # Sent in the hello packet; the web client generates one per page load.
+        self._client_session_id = int(time.time() * 1000)
         self._on_disconnect_cb = None
         self.chat_ids: list[int] = []
         if chat_ids:
@@ -140,17 +310,11 @@ class MaxClient:
         if not self._ws or self._ws.closed:
             return -1
         seq = self._seq
-        pkt = {
-            "ver": 11,
-            "cmd": 0,
-            "seq": seq,
-            "opcode": opcode,
-            "payload": payload,
-        }
-        self._seq += 1
-        raw = json.dumps(pkt, ensure_ascii=False)
-        log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, self._mask_sensitive(raw[:800]))
-        await self._ws.send_str(raw)
+        self._seq = -32768 if seq == 32767 else seq + 1
+        frame = encode_frame(cmd=0, seq=seq, opcode=opcode, payload=payload)
+        payload_preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
+        log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, self._mask_sensitive(payload_preview[:800]))
+        await self._ws.send_bytes(frame)
         return seq
 
     async def cmd(self, opcode: int, payload: dict, timeout: float = 10) -> dict:
@@ -204,26 +368,24 @@ class MaxClient:
                         self._pending.clear()
 
                         log.info("Connected. Sending handshake...")
-                        await self._send(
-                            OpCode.HANDSHAKE,
-                            {
-                                "deviceId": self.device_id,
-                                "userAgent": {
-                                    "deviceType": "WEB",
-                                    "deviceName": "Chrome 131.0.0.0",
-                                    "headerUserAgent": _USER_AGENT,
-                                    "appVersion": "26.4.7",
-                                },
-                            },
-                        )
+                        await self._send(OpCode.HANDSHAKE, self._hello_payload())
 
                         self._heartbeat_task = asyncio.create_task(
                             self._heartbeat_loop()
                         )
 
                         async for msg in ws:
-                            if msg.type == aiohttp.WSMsgType.TEXT:
-                                await self._handle(json.loads(msg.data))
+                            if msg.type == aiohttp.WSMsgType.BINARY:
+                                try:
+                                    data = decode_frame(msg.data)
+                                except Exception:
+                                    # Broad on purpose: no decoding failure,
+                                    # present or future, may tear down the
+                                    # connection. decode_frame logs the details.
+                                    continue
+                                await self._handle(data)
+                            elif msg.type == aiohttp.WSMsgType.TEXT:
+                                log.warning("Ignoring legacy text WebSocket frame")
                             elif msg.type in (
                                 aiohttp.WSMsgType.CLOSED,
                                 aiohttp.WSMsgType.ERROR,
@@ -241,6 +403,12 @@ class MaxClient:
                         if not fut.done():
                             fut.cancel()
                     self._pending.clear()
+                    # Nobody will deliver NOTIF_ATTACH on a dead socket — release
+                    # uploads instead of leaving them to time out.
+                    for fut in self._attach_waiters.values():
+                        if not fut.done():
+                            fut.cancel()
+                    self._attach_waiters.clear()
 
                 if self._on_disconnect_cb:
                     try:
@@ -250,6 +418,26 @@ class MaxClient:
 
                 log.info("Reconnecting in %ds...", self.RECONNECT_SEC)
                 await asyncio.sleep(self.RECONNECT_SEC)
+
+    def _hello_payload(self) -> dict:
+        """First packet (opcode 6), laid out like the web client's own."""
+        return {
+            "deviceId": self.device_id,
+            "userAgent": {
+                "deviceType": "WEB",
+                "pushDeviceType": "WEBPUSH",
+                "locale": "ru",
+                "deviceLocale": "ru",
+                "osVersion": _OS_VERSION,
+                "deviceName": _DEVICE_NAME,
+                "headerUserAgent": _USER_AGENT,
+                "isPwa": False,
+                "appVersion": APP_VERSION,
+                "screen": _SCREEN,
+                "timezone": _TIMEZONE,
+            },
+            "clientSessionId": self._client_session_id,
+        }
 
     # ── event dispatcher ───────────────────────────────────────────
 
@@ -276,7 +464,7 @@ class MaxClient:
 
         # server-initiated events — not a reply to one of our requests
         else:
-            payload_preview = json.dumps(payload, ensure_ascii=False)
+            payload_preview = json.dumps(payload, ensure_ascii=False, default=_json_default)
             if len(payload_preview) > 3000:
                 payload_preview = payload_preview[:3000] + "…"
 
@@ -310,10 +498,40 @@ class MaxClient:
                 self.process_message(payload)
 
             elif op in (OpCode.HEARTBEAT_PING,):
-                log.debug("Heartbeat op=%s", op)
+                if cmd == 0:
+                    log.debug("<<< HEARTBEAT PING — sending ACK")
+                    await self._send(
+                        OpCode.HEARTBEAT_PING,
+                        {"interactive": True},
+                    )
+                elif cmd == 1:
+                    log.debug("<<< HEARTBEAT RESPONSE seq=%s", seq)
+                else:
+                    log.warning(
+                        "Unexpected heartbeat cmd=%s seq=%s",
+                        cmd,
+                        seq,
+                    )
 
-            elif cmd not in (1, 3):
+            elif op == OpCode.NOTIF_ATTACH:
+                self._resolve_attach_waiter(payload.get("fileId"))
+
+            elif cmd == 3:
+                # An error reply to a request sent without a pending future
+                # (hello, auth). Dropped silently, it leaves a connection that
+                # heartbeats fine but never authorizes — most often a
+                # token/device mismatch.
+                log.warning("<<< ERROR op=%-4s seq=%s | %s", op, seq, self._mask_sensitive(payload_preview[:500]))
+
+            elif cmd != 1:
                 log.info("<<< EVENT op=%-4s cmd=%-3s | %s", op, cmd, self._mask_sensitive(payload_preview[:500]))
+
+    def _resolve_attach_waiter(self, file_id) -> None:
+        """Mark an uploaded file as processed, releasing whoever waits to attach it."""
+        log.info("Attachment ready: fileId=%s", file_id)
+        fut = self._attach_waiters.get(str(file_id))
+        if fut is not None and not fut.done():
+            fut.set_result(True)
 
     def process_message(self, payload):
         if self._on_message_cb:
@@ -337,21 +555,107 @@ class MaxClient:
         log.info("fetch_contacts(%s) → keys: %s", contact_ids, list(resp.keys()))
         return resp
 
-    async def send_message(self, chat_id, text: str, elements=None) -> dict:
-        """Send a text message to a Max chat. Returns the server response."""
+    async def send_message(self, chat_id, text: str, elements=None, attaches=None) -> dict:
+        """Send a message to a Max chat. Returns the server response.
+
+        attaches: list of attach dicts as returned by upload_file().
+        """
         if elements is None:
             elements = []
         cid = int(time.time() * 1000) * 1000 + random.randint(0, 999)
+        message: dict[str, Any] = {"text": text, "cid": cid, "elements": elements}
+        if attaches:
+            message["attaches"] = attaches
         resp = await self.cmd(
             OpCode.SEND_MESSAGE,
             {
                 "chatId": chat_id,
-                "message": {"text": text, "cid": cid, "elements": elements},
+                "message": message,
                 "notify": True,
             },
         )
-        log.info("send_message(chat=%s) → %s", chat_id, "OK" if resp else "FAIL")
+        log.info("send_message(chat=%s, attaches=%d) → %s",
+                 chat_id, len(attaches or []), "OK" if resp else "FAIL")
         return resp
+
+    async def upload_file(self, data: bytes, filename: str) -> dict | None:
+        """Upload a file to Max and return an attach dict ready for send_message().
+
+        Three steps: ask the server for an upload slot (opcode 87), POST the bytes
+        there as multipart/form-data, then wait until the server reports the file
+        processed (NOTIF_ATTACH) — attaching it any earlier is rejected with
+        "attachment.not.ready". Returns None if any step fails.
+        """
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        resp = await self.cmd(
+            OpCode.FILE_UPLOAD,
+            {"name": filename, "size": len(data), "ext": ext, "count": 1},
+        )
+        info = (resp or {}).get("info") or []
+        if not info or not isinstance(info[0], dict):
+            log.warning("FILE_UPLOAD gave no upload info for %s: %s", filename, resp)
+            return None
+
+        slot = info[0]
+        url = slot.get("url")
+        file_id = slot.get("fileId")
+        token = slot.get("token")
+        if not (url and file_id and token):
+            log.warning("FILE_UPLOAD info incomplete for %s: %s", filename, slot)
+            return None
+
+        # Register the waiter before uploading: the notification can arrive
+        # before the POST call even returns.
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future[bool] = loop.create_future()
+        self._attach_waiters[str(file_id)] = ready
+        try:
+            if not await self._post_file(url, data, filename):
+                return None
+            try:
+                await asyncio.wait_for(ready, timeout=self.ATTACH_READY_TIMEOUT_SEC)
+            except asyncio.TimeoutError:
+                # Best effort: try attaching anyway, the server will say if it is early.
+                log.warning("No NOTIF_ATTACH for %s (fileId=%s) in %ds — attaching anyway",
+                            filename, file_id, self.ATTACH_READY_TIMEOUT_SEC)
+            except asyncio.CancelledError:
+                log.warning("Wait for attachment %s cancelled (connection lost?)", file_id)
+                return None
+        finally:
+            self._attach_waiters.pop(str(file_id), None)
+
+        return {
+            "_type": "FILE",
+            "fileId": file_id,
+            "token": token,
+            "name": slot.get("name") or filename,
+            "size": len(data),
+        }
+
+    async def _post_file(self, url: str, data: bytes, filename: str) -> bool:
+        """POST raw bytes to a Max upload URL as multipart/form-data."""
+        session = getattr(self, "_session", None)
+        close_after = False
+        if session is None or session.closed:
+            session = aiohttp.ClientSession(headers=_BROWSER_HEADERS, connector=self._make_connector())
+            close_after = True
+        try:
+            form = aiohttp.FormData()
+            form.add_field("file", data, filename=filename)
+            async with session.post(
+                url, data=form, headers=_HTTP_HEADERS,
+                timeout=aiohttp.ClientTimeout(total=300),
+            ) as resp:
+                if resp.status == 200:
+                    log.info("Uploaded %s (%d bytes) to Max", filename, len(data))
+                    return True
+                log.warning("Upload of %s failed — HTTP %d", filename, resp.status)
+        except Exception:
+            log.exception("Upload error for %s", filename)
+        finally:
+            if close_after:
+                await session.close()
+        return False
 
     async def download_file(self, url: str, omit_origin: bool = False) -> bytes | None:
         """Download a file by URL, returning raw bytes or None on failure.
@@ -372,11 +676,11 @@ class MaxClient:
             ) as resp:
                 if resp.status == 200:
                     data = await resp.read()
-                    log.info("Downloaded %s (%d bytes)", url[:120], len(data))
+                    log.info("Downloaded %s (%d bytes)", safe_url(url), len(data))
                     return data
-                log.warning("Download failed %s — HTTP %d", url[:120], resp.status)
+                log.warning("Download failed %s — HTTP %d", safe_url(url), resp.status)
         except Exception:
-            log.exception("Download error: %s", url[:120])
+            log.exception("Download error: %s", safe_url(url))
         finally:
             if close_after:
                 await session.close()
@@ -421,7 +725,7 @@ class MaxClient:
         path = os.path.join(DEBUG_DIR, filename)
         try:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2, default=_json_default)
             log.info("Dumped %s (%d bytes)", path, os.path.getsize(path))
         except Exception:
             log.exception("Failed to dump %s", path)
